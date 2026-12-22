@@ -114,7 +114,7 @@ NavMeshSettings:
     maxJumpAcrossDistance: 0
     minRegionArea: 2
     manualCellSize: 0
-    cellSize: 0.16666667
+    cellSize: 16666667
     manualTileSize: 0
     tileSize: 256
     buildHeightMesh: 0
@@ -629,8 +629,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   panSpeed: 20
   zoomSpeed: 4
-  minZoom: 4
-  maxZoom: 50
+  minZoom: 2
+  maxZoom: 110
 --- !u!1 &618665838
 GameObject:
   m_ObjectHideFlags: 0
@@ -739,13 +739,15 @@ MonoBehaviour:
   tilePrefab: {fileID: 5027224814130342003, guid: 1f59b5f3078ed61498a93370fb11342c, type: 3}
   buttonController: {fileID: 1117464185}
   hoverText: {fileID: 679359660}
-  width: 100
-  height: 100
-  thermalConductivitySpeedup: 10
-  airflowSpeed: 1
+  width: 70
+  height: 70
   isPaused: 1
-  gravity: 0.3
-  friction: 0.993
+  cellSize: 1
+  maximumSubsteps: 8
+  physicsMillisecondsPerFrame: 10
+  transportFraction: 0.4
+  visualUpdatesPerSecond: 30
+  seed: 3812
 --- !u!4 &648148135
 Transform:
   m_ObjectHideFlags: 0

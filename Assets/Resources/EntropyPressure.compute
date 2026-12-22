@@ -1,0 +1,167 @@
+#pragma kernel ComponentMeans
+#pragma kernel InitializeDirection
+#pragma kernel ApplyMatrix
+#pragma kernel ReduceDenominator
+#pragma kernel FinalizeAlpha
+#pragma kernel UpdateSolution
+#pragma kernel ProjectZ
+#pragma kernel ReduceDot
+#pragma kernel FinalizeInit
+#pragma kernel FinalizeBeta
+#pragma kernel UpdateDirection
+#pragma kernel WriteResult
+#pragma target 5.0
+
+// Portable SM5 float32 PCG. Background pressure and final residual verification
+// stay in CPU float64. No NVIDIA extensions, float atomics or GPU FP64 required.
+// Fields[2*i] = solution correction, residual, preconditioned residual, direction.
+// Fields[2*i+1].x = matrix*direction.
+RWStructuredBuffer<float4> _Fields;
+StructuredBuffer<float4> _Matrix;
+StructuredBuffer<int4> _Neighbours;
+StructuredBuffer<int> _Component;
+StructuredBuffer<int> _Members;
+StructuredBuffer<int2> _Ranges;
+RWStructuredBuffer<float2> _Means;
+RWStructuredBuffer<float4> _Partials;
+// Control[0] = dot(r,z), alpha, beta, state (0 running,1 converged,2 breakdown).
+// Control[1] = max residual, tolerance, iterations, reserved.
+RWStructuredBuffer<float4> _Control;
+RWStructuredBuffer<float> _Output;
+uint _Count;
+uint _ComponentCount;
+uint _GroupCount;
+groupshared float4 scratch[128];
+
+bool Running() { return _Control[0].w == 0; }
+void SumMaxReduce(uint lane)
+{
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 64; stride > 0; stride >>= 1)
+    {
+        if (lane < stride)
+        {
+            scratch[lane].x += scratch[lane + stride].x;
+            scratch[lane].y = max(scratch[lane].y, scratch[lane + stride].y);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+[numthreads(128,1,1)]
+void ComponentMeans(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (!Running() || group.x >= _ComponentCount) return;
+    int2 range = _Ranges[group.x];
+    float weighted = 0, sumZ = 0;
+    for (int j = range.x + (int)lane; j < range.y; j += 128)
+    {
+        int i = _Members[j]; float4 fields = _Fields[2*i];
+        weighted += _Matrix[2*i].x * fields.w; sumZ += fields.z;
+    }
+    scratch[lane] = float4(weighted, sumZ, 0, 0);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 64; stride > 0; stride >>= 1)
+    {
+        if (lane < stride) scratch[lane].xy += scratch[lane + stride].xy;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0)
+    {
+        float4 m = _Matrix[2 * _Members[range.x]];
+        _Means[group.x] = scratch[0].xy * float2(m.z, m.w);
+    }
+}
+[numthreads(128,1,1)]
+void InitializeDirection(uint3 id : SV_DispatchThreadID)
+{
+    if (!Running() || id.x >= _Count) return;
+    int i = id.x, c = _Component[i]; float4 f = _Fields[2*i];
+    f.z = c < 0 ? 0 : f.z - _Means[c].y; f.w = f.z; _Fields[2*i] = f;
+}
+[numthreads(128,1,1)]
+void ApplyMatrix(uint3 id : SV_DispatchThreadID)
+{
+    if (!Running() || id.x >= _Count) return;
+    int i = id.x, c = _Component[i];
+    float d = _Fields[2*i].w; float4 m = _Matrix[2*i], edges = _Matrix[2*i+1]; int4 n = _Neighbours[i];
+    float value = c < 0 ? d : m.x * (d - _Means[c].x);
+    if (n.x >= 0) value += edges.x * (d - _Fields[2*n.x].w);
+    if (n.y >= 0) value += edges.y * (d - _Fields[2*n.y].w);
+    if (n.z >= 0) value += edges.z * (d - _Fields[2*n.z].w);
+    if (n.w >= 0) value += edges.w * (d - _Fields[2*n.w].w);
+    _Fields[2*i+1] = float4(value,0,0,0);
+}
+[numthreads(128,1,1)]
+void ReduceDenominator(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (!Running()) return;
+    float value = id.x < _Count ? _Fields[2*id.x].w * _Fields[2*id.x+1].x : 0;
+    scratch[lane] = float4(value,0,0,0); SumMaxReduce(lane);
+    if (lane == 0) _Partials[group.x] = scratch[0];
+}
+[numthreads(128,1,1)]
+void FinalizeAlpha(uint lane : SV_GroupIndex)
+{
+    if (!Running()) return;
+    float value = 0; for (uint j = lane; j < _GroupCount; j += 128) value += _Partials[j].x;
+    scratch[lane] = float4(value,0,0,0); SumMaxReduce(lane);
+    if (lane == 0)
+    {
+        float4 c = _Control[0]; float denom = scratch[0].x;
+        if (!(denom > 1e-35) || !isfinite(denom)) c.w = 2;
+        else c.y = c.x / denom;
+        _Control[0] = c;
+    }
+}
+[numthreads(128,1,1)]
+void UpdateSolution(uint3 id : SV_DispatchThreadID)
+{
+    if (!Running() || id.x >= _Count) return;
+    int i = id.x; float4 f = _Fields[2*i]; float alpha = _Control[0].y;
+    f.x += alpha * f.w; f.y -= alpha * _Fields[2*i+1].x;
+    f.z = f.y / _Matrix[2*i].y; _Fields[2*i] = f;
+}
+[numthreads(128,1,1)]
+void ProjectZ(uint3 id : SV_DispatchThreadID)
+{
+    if (!Running() || id.x >= _Count) return;
+    int i = id.x, c = _Component[i]; float4 f = _Fields[2*i];
+    f.z = c < 0 ? 0 : f.z - _Means[c].y; _Fields[2*i] = f;
+}
+[numthreads(128,1,1)]
+void ReduceDot(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (!Running()) return;
+    float4 f = id.x < _Count ? _Fields[2*id.x] : float4(0,0,0,0);
+    scratch[lane] = float4(f.y * f.z, abs(f.y),0,0); SumMaxReduce(lane);
+    if (lane == 0) _Partials[group.x] = scratch[0];
+}
+void FinishDot(uint lane, bool initial)
+{
+    if (!Running()) return;
+    float sum = 0, maximum = 0;
+    for (uint j = lane; j < _GroupCount; j += 128) { sum += _Partials[j].x; maximum = max(maximum, _Partials[j].y); }
+    scratch[lane] = float4(sum,maximum,0,0); SumMaxReduce(lane);
+    if (lane == 0)
+    {
+        float4 c = _Control[0], stats = _Control[1];
+        c.z = initial || abs(c.x) < 1e-35 ? 0 : scratch[0].x / c.x; c.x = scratch[0].x;
+        stats.x = scratch[0].y; if (!initial) stats.z += 1;
+        if (!isfinite(c.x) || !isfinite(stats.x)) c.w = 2;
+        else if (stats.x <= stats.y) c.w = 1;
+        _Control[0] = c; _Control[1] = stats;
+    }
+}
+[numthreads(128,1,1)] void FinalizeInit(uint lane : SV_GroupIndex) { FinishDot(lane,true); }
+[numthreads(128,1,1)] void FinalizeBeta(uint lane : SV_GroupIndex) { FinishDot(lane,false); }
+[numthreads(128,1,1)]
+void UpdateDirection(uint3 id : SV_DispatchThreadID)
+{
+    if (!Running() || id.x >= _Count) return;
+    int i = id.x; float4 f = _Fields[2*i]; f.w = f.z + _Control[0].z * f.w; _Fields[2*i] = f;
+}
+[numthreads(128,1,1)]
+void WriteResult(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _Count) _Output[id.x] = _Fields[2*id.x].x;
+}
